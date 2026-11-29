@@ -36,7 +36,7 @@ def strike_window(cue, radius, band, contact_fraction):
             intervals.append((opening, closing))
     for opens, closes in intervals:
         if opens <= strike_time <= closes:
-            return StrikeWindow(anchor, opens, closes)
+            return StrikeWindow(anchor, max(opens, cue.earliest_strike_s), closes)
     return None
 
 

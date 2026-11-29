@@ -89,7 +89,7 @@ def main(argv=None, *, on_round_finished=None) -> int:
     parser.add_argument("--intercept", action="store_true", help="play the depth-layer intercept round")
     parser.add_argument("--practice", action="store_true", help="dual-hand follow and depth references without scoring")
     parser.add_argument("--dual-hand", action="store_true", help="enable first-contact scoring for both wrists")
-    parser.add_argument("--full-round", action="store_true", help="enable a 66-second multi-wave intercept round")
+    parser.add_argument("--full-round", action="store_true", help="enable the multi-wave intercept course")
     parser.add_argument("--horizontal-birds", action="store_true", help="fly birds sideways at randomized calibrated depths")
     parser.add_argument("--incoming-balls", action="store_true", help="intercept birds flying toward you in first person")
     parser.add_argument("--intercept-log", type=Path, help="new JSONL file of intercept observations and events")

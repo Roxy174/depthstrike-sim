@@ -63,6 +63,9 @@ def incoming_lane_at_station(cue, station, layout, calibrated_shoulders, config,
         speed = distance / (cue.end_s - cue.start_s)
         start_z = max(.12, end[2] - distance * end[2] / np.linalg.norm(end))
         start = end * (start_z / end[2])
+        if cue.min_approach_s:
+            # A shorter runway slows the flight instead of shortening its approach.
+            return replace(cue, start=start, end=end, runout_z_m=runout)
         end_s = cue.start_s + np.linalg.norm(end - start) / speed
         return replace(cue, start=start, end=end, end_s=min(cue.end_s, end_s), runout_z_m=runout)
     start_z = max(.12, end[2] - (cue.end[2] - cue.start[2]))
@@ -271,6 +274,11 @@ class Cue:
     long_approach: bool = False
     uniform: bool = False
     runout_z_m: float = 0.
+    min_approach_s: float = 0.
+
+    @property
+    def earliest_strike_s(self):
+        return self.start_s + self.min_approach_s
 
     @property
     def strike_plane(self):
@@ -282,7 +290,10 @@ class Cue:
         """Course timing for a punch while the bird approaches its calibrated lane."""
         duration = self.end_s - self.start_s
         if self.uniform:
-            return self.end_s - min(.75, .30 * duration)
+            preferred = self.end_s - min(.75, .30 * duration)
+            if self.min_approach_s:
+                return max(preferred, self.earliest_strike_s + .20)
+            return preferred
         return self.start_s + .48 * duration
 
     def position(self, elapsed):
@@ -639,11 +650,24 @@ def product_schedule(layout, duration, shoulders, calibration_hand, intrinsics, 
     return tuple(cues)
 
 
+def _reserve_approach_time(cues, min_approach_s):
+    # One input-gap allowance keeps the full lead visible between sampled frames.
+    lead = min_approach_s + .12
+    delay = 0.
+    for cue in cues:
+        span = cue.end_s - cue.start_s
+        opening = 0. if cue.kind == "bomb" else lead
+        extra = max(0., opening + 1.10 - span) if opening else 0.
+        yield replace(cue, start_s=cue.start_s + delay, end_s=cue.end_s + delay + extra,
+                      min_approach_s=opening)
+        delay += extra
+
+
 def build_schedule(layout, duration, intrinsics=None, radius=.08, *, study=None, double_bomb_wave=False,
                    wave_profile="classic", lateral_seed=None, round_number=1, round_trip=False,
                    product_round=False, shoulders=None, calibration_hand=None, incoming_balls=False,
                    long_approach=False, strike_round=False, chest_height=False, single_shoulder_y=None,
-                   strike_pacing=False):
+                   strike_pacing=False, min_approach_s=0.):
     if study is not None:
         return study.schedule(layout)
     if product_round or incoming_balls:
@@ -651,6 +675,9 @@ def build_schedule(layout, duration, intrinsics=None, radius=.08, *, study=None,
         cues = product_schedule(layout, duration, shoulders, calibration_hand, intrinsics, radius, lateral_seed, round_number,
                                 chest_height=chest_height, single_shoulder_y=single_shoulder_y, strike_pacing=paced)
         if incoming_balls:
+            longer_course = strike_round and min_approach_s > 0.
+            if longer_course:
+                cues = _reserve_approach_time(cues, min_approach_s)
             rng = random.Random(((lateral_seed or 0) << 32) + round_number)
             incoming = []
             for cue in cues:
@@ -662,7 +689,7 @@ def build_schedule(layout, duration, intrinsics=None, radius=.08, *, study=None,
                 start_s = cue.start_s
                 if extended:
                     distance += .80
-                if extended and not paced:
+                if extended and not paced and not longer_course:
                     # Borrow only idle time. Keep a gap after every previous bird or hazard.
                     previous_end = incoming[-1].end_s if incoming else 0.
                     start_s = max(previous_end + .22 * duration / 66., start_s - .90 * duration / 66.)
@@ -679,8 +706,11 @@ def build_schedule(layout, duration, intrinsics=None, radius=.08, *, study=None,
                     end = end * ((end[2] + runout) / end[2])
                     ray_z = end[2] / np.linalg.norm(end)
                     available_s = (end[2] - .12) / (ray_z * speed)
-                    start_s = max(start_s, cue.end_s - available_s)
+                    if not cue.min_approach_s:
+                        start_s = max(start_s, cue.end_s - available_s)
                     start_z = end[2] - ray_z * speed * (cue.end_s - start_s)
+                    if cue.min_approach_s:
+                        start_z = max(.12, start_z)
                 start = end * (start_z / end[2])
                 incoming.append(replace(cue, start=start, end=end, start_s=start_s, incoming=True,
                                         long_approach=extended, uniform=uniform, runout_z_m=runout,
@@ -780,6 +810,7 @@ class InterceptRound:
         self.layout = None
         self.cues = ()
         self.elapsed = 0.
+        self._round_end_s = self.config.round_duration_s
         self.active_cue = None
         self._guidance_hand = None
         self._guidance_missing_since = None
@@ -935,11 +966,14 @@ class InterceptRound:
                                        long_approach=self.config.intercept_long_approach,
                                        strike_round=self.config.intercept_strike_round,
                                        strike_pacing=self.config.intercept_strike_pacing,
+                                       min_approach_s=self.config.intercept_min_approach_s,
                                        chest_height=self.config.intercept_chest_height,
                                        single_shoulder_y=(next(iter(self._station_shoulders.values()))[1]
                                                           if len(self._station_shoulders) == 1 else None),
                                        shoulders=self._product_shoulders, calibration_hand=hand,
                                        lateral_seed=self.config.intercept_bird_seed, round_number=self.round_number)
+            if any(cue.min_approach_s for cue in self.cues):
+                self._round_end_s = max(self._round_end_s, self.cues[-1].end_s + .20)
             self.course_references = {}
             for layer in ("near", "far"):
                 if any(cue.layer == layer for cue in self.cues[:7]):
@@ -1173,17 +1207,24 @@ class InterceptRound:
         if path.must_exit or path.previous is None or self.elapsed <= old_elapsed:
             path.must_exit = self._inside(wrist, cue.position(self.elapsed), cue)
             return None
+        elapsed_start = max(old_elapsed, cue.earliest_strike_s) if cue.min_approach_s else old_elapsed
         elapsed_end = min(cue.end_s, self.elapsed)
-        segment_fraction = (elapsed_end - old_elapsed) / (self.elapsed - old_elapsed)
-        wrist_end = path.previous + (wrist - path.previous) * segment_fraction
+        if elapsed_end <= elapsed_start:
+            return None
+        duration = self.elapsed - old_elapsed
+        first = (elapsed_start - old_elapsed) / duration
+        last = (elapsed_end - old_elapsed) / duration
+        motion = wrist - path.previous
+        wrist_start = path.previous if first == 0. else path.previous + motion * first
+        wrist_end = path.previous + motion * last
         radius = self.config.hand_radius_m + self.config.target_radius_m - self.config.overlap_depth_m
-        knots = tuple(((t - old_elapsed) / (elapsed_end - old_elapsed), cue.position(t))
-                      for t in cue.motion_knots(old_elapsed, elapsed_end))
-        fraction = flight_contact_fraction(path.previous, wrist_end, cue.position(old_elapsed),
+        knots = tuple(((t - elapsed_start) / (elapsed_end - elapsed_start), cue.position(t))
+                      for t in cue.motion_knots(elapsed_start, elapsed_end))
+        fraction = flight_contact_fraction(wrist_start, wrist_end, cue.position(elapsed_start),
                                            cue.position(elapsed_end), radius, self._contact_band(cue), knots)
         if fraction is None or (elapsed_end == cue.end_s and fraction >= 1.):
             return None
-        return fraction * segment_fraction
+        return first + fraction * (last - first)
 
     def _select_guidance_hand(self, preferred, measured, timestamp_s):
         if self._guidance_hand is None or self._guidance_hand in measured:
@@ -1450,7 +1491,7 @@ class InterceptRound:
         elif not measured:
             self.lost_s += dt if contiguous else 0.
             if not strike_clock and not self._expiry_held and self.lost_s <= self.config.calibration_grace_s and contiguous:
-                next_elapsed = min(self.config.round_duration_s, self.elapsed + dt)
+                next_elapsed = min(self._round_end_s, self.elapsed + dt)
                 # Once the next step would expire this cue, keep its remaining time until reacquisition.
                 self._expiry_held = (self.config.intercept_require_tracking_at_expiry and before is not None
                                      and before.target_id not in self.resolved and next_elapsed + 1e-9 >= before.end_s)
@@ -1463,7 +1504,7 @@ class InterceptRound:
             advance = clock_continues if strike_clock else (
                 contiguous and any(paths[hand].previous is not None for hand in measured))
             if advance:
-                self.elapsed = min(self.config.round_duration_s, self.elapsed + dt)
+                self.elapsed = min(self._round_end_s, self.elapsed + dt)
             status = "RUNNING"
         active = next((cue for cue in self.cues if cue.start_s <= self.elapsed < cue.end_s), None)
         if place_from_body and active is not None and active is not before:
@@ -1524,7 +1565,7 @@ class InterceptRound:
                 while path.history and path.history[0][1] < frame.timestamp_s - .50:
                     path.history.popleft()
                 path.history.append((self.elapsed, frame.timestamp_s, path.previous))
-        if self.hearts == 0 or self.elapsed >= self.config.round_duration_s:
+        if self.hearts == 0 or self.elapsed >= self._round_end_s:
             status = "FINISHED"
             self.course_finished = self.product_round
         visible = active is not None and active.target_id not in self.resolved and status != "FINISHED"
@@ -1603,10 +1644,10 @@ class InterceptRound:
                 detail["incoming_balls"] = True
             if self.config.intercept_strike_round:
                 detail["strike_required"] = True
-                if self.config.intercept_strike_pacing and visible and active.uniform:
+                if visible and active.uniform and (self.config.intercept_strike_pacing or active.min_approach_s):
                     # Indicate the calibrated lane window independently of the player's fist position.
                     in_lane = self._inside(active.strike_plane, targets[0].center, active)
-                    detail["strike_phase"] = "ready" if in_lane else "approach"
+                    detail["strike_phase"] = "ready" if in_lane and self.elapsed >= active.earliest_strike_s else "approach"
             opportunities = {}
             for side in WRIST_HANDS:
                 assigned = {cue.target_id for cue in self.cues if cue.opportunity_side == side and cue.kind != "bomb"}
@@ -1662,7 +1703,7 @@ class InterceptRound:
         elif self.cues and not dual_hand:
             depth_warnings = {side: warning for side, warning in depth_warnings.items() if side == self.hand}
         return SceneState(tracked, targets, self.score, self.hits,
-                          max(0., self.config.round_duration_s - self.elapsed), events, status,
+                          max(0., self._round_end_s - self.elapsed), events, status,
                           fists=wrists, feedback=feedback,
                           diagnostics=diagnostics, display_joints=self.tracker.display_joints, intercept=detail,
                           next_target_in_s=next_target_in_s,

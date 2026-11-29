@@ -71,6 +71,7 @@ class AppConfig:
     intercept_strike_round: bool = False  # Earlier product recordings also scored passive blocks.
     intercept_strike_pacing: bool = False  # Historical strike recordings use the original timing.
     intercept_strike_guidance: bool = False
+    intercept_min_approach_s: float = 0.
     intercept_short_reach: bool = False  # Old recordings retain their original opening criteria.
     intercept_incoming_balls: bool = False
     intercept_long_approach: bool = False  # Historical incoming recordings used the shorter cubic flight.
@@ -179,7 +180,7 @@ class AppConfig:
                 continue
             if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value):
                 raise ValueError(f"{item.name} must be finite and numeric")
-            if value < 0 or (value == 0 and item.name not in {"smoothing_tau_s", "calibration_duration_s", "target_height_m", "fist_offset_m", "calibration_grace_s", "pose_confidence_threshold", "segmentation_threshold", "depth_recovery_s", "intercept_bird_forward_m"}):
+            if value < 0 or (value == 0 and item.name not in {"smoothing_tau_s", "calibration_duration_s", "target_height_m", "fist_offset_m", "calibration_grace_s", "pose_confidence_threshold", "segmentation_threshold", "depth_recovery_s", "intercept_bird_forward_m", "intercept_min_approach_s"}):
                 raise ValueError(f"{item.name} must be positive")
         if not 0 < self.target_reach_ratio < 1:
             raise ValueError("target_reach_ratio must be in (0, 1)")

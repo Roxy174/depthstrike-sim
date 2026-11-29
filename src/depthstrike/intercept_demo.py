@@ -39,12 +39,17 @@ class InterceptDemoSource:
                               long_approach=self.config.intercept_long_approach,
                               strike_round=self.config.intercept_strike_round,
                               strike_pacing=self.config.intercept_strike_pacing,
+                              min_approach_s=self.config.intercept_min_approach_s,
                               chest_height=self.config.intercept_chest_height,
                               shoulders=self.shoulders, calibration_hand="left",
                               double_bomb_wave=self.config.intercept_double_bomb_wave,
                               wave_profile=self.config.intercept_wave_profile,
                               lateral_seed=self.config.intercept_bird_seed, round_number=self.round_number,
                               round_trip=self.config.intercept_bird_round_trip)
+        self.body_step_s = 29.3
+        if any(cue.min_approach_s for cue in cues):
+            before, _ = max(zip(cues, cues[1:]), key=lambda pair: pair[1].start_s - pair[0].end_s)
+            self.body_step_s = before.end_s
         if self.config.intercept_body_reach:
             station = np.mean(self.shoulders, axis=0)
             return tuple(incoming_lane_at_station(cue, station, self.layout, self.shoulders, self.config, None)
@@ -74,7 +79,7 @@ class InterceptDemoSource:
         elif t < start:
             z = .75
         else:
-            time_s = min(t - start, self.config.round_duration_s)
+            time_s = min(t - start, max(self.config.round_duration_s, self.schedule[-1].end_s))
             cue = next((cue for cue in self.schedule if time_s < cue.end_s), self.schedule[-1])
             phase = np.clip((time_s - cue.start_s) / (cue.end_s - cue.start_s), 0, 1)
             progress = max(0., 1. - abs(phase - .48) / .34)
@@ -125,7 +130,7 @@ class InterceptDemoSource:
             shift = None
             if self.config.intercept_follow_body and self.config.intercept_wave_profile == "staged" and not self.acceptance:
                 # The player shifts sideways and back during the break between the middle waves.
-                step = np.clip((time_s - 29.3) / 2., 0., 1.)
+                step = np.clip((time_s - self.body_step_s) / 2., 0., 1.)
                 shift = np.array((.23, 0., .14)) * np.sin(np.pi * step) ** 2
             idle_right = self.neutral * (-1, 1, 1) if cue.opportunity_side else self.resting_right
             return self._frame(self.neutral if right else xyz, shift=shift, right_xyz=xyz if right else idle_right)
