@@ -1,9 +1,9 @@
-# 姿态模型
+# 运行模型
 
-使用 MediaPipe Pose Landmarker Lite（float16，模型版本 1）。权重不进入 Git。
+正式 Astra 入口使用 MediaPipe Pose Landmarker Lite 和 Hand Landmarker（float16，模型版本 1）。这两份权重通过本机脚本获取。`astra_elbow_motion/` 保存用于短时补偿的运行模型及其配置。
 
 ```powershell
-.venv\Scripts\python.exe scripts/download_pose_model.py
+.venv\Scripts\python.exe scripts/download_pose_model.py --astra
 ```
 
 下载器仅访问 Google 官方模型地址，不覆盖已有模型，并生成来源、版本与 SHA-256 元信息。程序启动不会联网下载。

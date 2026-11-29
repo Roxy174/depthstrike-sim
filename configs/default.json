@@ -1,5 +1,9 @@
 {
-  "interaction_mode": "guided",
+  "interaction_mode": "direct",
+  "hit_mode": "overlap",
+  "overlap_depth_m": 0.02,
+  "fist_mode": "wrist",
+  "partial_tracking": true,
   "fist_offset_m": 0.06,
   "hand_radius_m": 0.06,
   "target_radius_m": 0.08,
@@ -8,6 +12,6 @@
   "round_duration_s": 60.0,
   "smoothing_tau_s": 0.035,
   "punch_speed_m_s": 0.65,
-  "calibration_duration_s": 0.6,
-  "target_reach_ratio": 0.85
+  "direct_target_forward_m": 0.30,
+  "direct_targets_per_hand": 3
 }

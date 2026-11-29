@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "horizons_s": [
+    0.0,
+    0.05,
+    0.1,
+    0.15
+  ],
+  "onnx": {
+    "path": "arm-motion.onnx",
+    "sha256": "843f48b0892ad059fb90610465bd7cbf8ed94d6b78ba5e67c3e4fc1ccb087348",
+    "input_shapes": {
+      "features": [
+        1,
+        6,
+        24
+      ],
+      "base": [
+        1,
+        6,
+        3
+      ],
+      "timestamp": [
+        1
+      ],
+      "state": [
+        5,
+        2,
+        1,
+        6,
+        4,
+        32,
+        32
+      ],
+      "state_times": [
+        1,
+        32
+      ]
+    }
+  },
+  "architecture": {
+    "width": 128,
+    "layers": 4,
+    "heads": 4,
+    "elbow_observer": "8-sample causal shared MLP",
+    "extra_cache_layers": 1
+  },
+  "validation": {
+    "interval_ratio_p90_xyz": [
+      1.6355737447738647,
+      1.912724494934082,
+      1.9034428596496582
+    ],
+    "elbow_native_interval_ratio_p90_xyz": [
+      1.1226943731307983,
+      1.898408055305481,
+      2.081972122192383
+    ]
+  }
+}

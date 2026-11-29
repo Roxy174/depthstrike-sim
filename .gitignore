@@ -25,11 +25,32 @@ dist/
 # Large or private data; keep download/usage documentation trackable
 /models/*
 !/models/README.md
+!/models/astra_elbow_motion/
+/models/astra_elbow_motion/*
+!/models/astra_elbow_motion/arm-motion.onnx
+!/models/astra_elbow_motion/model.json
 /data/raw/
 /recordings/
 /outputs/
 /.cache/
 /Log/
+
+# Unity-generated files. Assets, ProjectSettings and package manifests are source.
+/unity/class_project/Library/
+/unity/class_project/Logs/
+/unity/class_project/Temp/
+/unity/class_project/obj/
+/unity/class_project/UserSettings/
+/unity/class_project/*.csproj
+/unity/class_project/*.sln
+/unity/class_project/Assets/AngryGroupmates/Models/Character/Body/X Bot.fbx
+
+# Local verification files and reproductions
+/tests/
+/unity/verification/
+/training/
+test_*.py
+*.jsonl
 
 # Operating-system files
 .DS_Store

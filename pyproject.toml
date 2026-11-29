@@ -11,15 +11,16 @@ dependencies = ["numpy==2.2.6"]
 
 [project.optional-dependencies]
 dev = ["pytest==8.3.5"]
-display = ["open3d==0.19.0", "opencv-contrib-python==4.11.0.86"]
-camera = ["mediapipe==0.10.32", "pyorbbecsdk2==2.1.2", "opencv-python==4.11.0.86", "opencv-contrib-python==4.11.0.86"]
+demo = ["opencv-contrib-python==4.11.0.86", "matplotlib>=3.9,<4"]
+replay = ["rerun-sdk==0.26.2"]
+display = ["open3d==0.19.0", "opencv-contrib-python==4.11.0.86", "pillow==13.0.0"]
+camera = ["mediapipe==0.10.32", "pyorbbecsdk2==2.1.2", "opencv-python==4.11.0.86", "opencv-contrib-python==4.11.0.86", "pillow==13.0.0"]
+astra = ["mediapipe==0.10.32", "opencv-contrib-python==4.11.0.86", "cv2-enumerate-cameras==1.1.14", "pillow==13.0.0"]
+arm-runtime = ["onnxruntime==1.27.0"]
+record-window = ["windows-capture==2.0.1; sys_platform == 'win32'", "psutil==7.2.2; sys_platform == 'win32'"]
 
 [project.scripts]
 depthstrike = "depthstrike.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["src"]

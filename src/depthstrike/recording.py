@@ -9,20 +9,34 @@ import numpy as np
 
 from . import __version__
 from .config import AppConfig
-from .types import HitEvent, Intrinsics, Joint3D, RGBDFrame, SkeletonFrame
+from .hand_axes import decode_hand_axes, encode_hand_axes
+from .types import FistAnchor, HitEvent, Intrinsics, Joint3D, RGBDFrame, SkeletonFrame
 
 COORDINATES = "camera_x_right_y_down_z_forward"
-ACTIONS = {"pause", "reset", "tracking_lost"}
+ACTIONS = {"pause", "reset", "recalibrate", "tracking_lost", "capture_reach"}
 
 
 def _dump(value):
     return json.dumps(value, allow_nan=False, separators=(",", ":"))+"\n"
 
 
+def decode_fist_anchors(row):
+    data = row.get("fist_anchors", {})
+    if not isinstance(data, dict) or data.keys() - {"left", "right"}:
+        raise ValueError("Invalid fist anchors")
+    return {side: FistAnchor(**value) for side, value in data.items()}
+
+
 def _header(kind, config, metadata):
     return {"format": kind, "version": 2, "unit": "m", "timestamp_unit": "s",
             "coordinates": COORDINATES, "program_version": __version__,
             "config": config.to_dict(), "metadata": metadata or {}}
+
+
+def decode_intrinsics(values):
+    values = dict(values)
+    values["distortion"] = tuple(values.get("distortion", ()))
+    return Intrinsics(**values)
 
 
 class _Resource:
@@ -101,13 +115,22 @@ class PoseRecorder(_Resource):
         self.stream = path.open("x", encoding="utf-8")
         self.stream.write(_dump(_header("depthstrike.pose", config, metadata)))
 
-    def write(self, frame, events, actions=()):
-        self.stream.write(_dump({"frame_id": frame.frame_id, "timestamp_s": frame.timestamp_s,
+    def write(self, frame, events, actions=(), *, intrinsics=None, hand_axes=None):
+        row = {"frame_id": frame.frame_id, "timestamp_s": frame.timestamp_s,
             "joints": {name: {"position": j.position.tolist() if j.position is not None else None,
                                "confidence": j.confidence, "invalid_reason": j.invalid_reason,
                                "provenance": j.provenance, "depth_quality": j.depth_quality, "age_s": j.age_s}
                        for name, j in frame.joints.items()},
-            "events": [asdict(e) for e in events], "actions": list(actions)}))
+            "events": [asdict(e) for e in events], "actions": list(actions)}
+        if intrinsics is not None:
+            row["intrinsics"] = asdict(intrinsics)
+        if hand_axes:
+            row["hand_axes"] = encode_hand_axes(hand_axes)
+        if frame.fist_anchors:
+            row["fist_anchors"] = {side: asdict(anchor) for side, anchor in frame.fist_anchors.items()}
+        if frame.nearby_wrist_depth_m:
+            row["nearby_wrist_depth_m"] = frame.nearby_wrist_depth_m
+        self.stream.write(_dump(row))
 
     def close(self): self.stream.close()
 
@@ -116,6 +139,15 @@ class PoseReplaySource(_Reader):
     def __init__(self, path):
         super().__init__(path, "depthstrike.pose")
         self.last_rgbd = None
+        self.advance_after_finish = self.metadata.get("multi_round") is True
+        self.intrinsics = None
+        self.last_hand_axes = {}
+        defaults = self.metadata.get("intrinsics")
+        try:
+            self._camera_intrinsics = decode_intrinsics(defaults) if isinstance(defaults, dict) else None
+        except (TypeError, ValueError) as exc:
+            self.close()
+            raise ValueError("Malformed recording camera intrinsics") from exc
 
     def read(self):
         row = self._row()
@@ -128,9 +160,24 @@ class PoseReplaySource(_Reader):
                                    j.get("provenance", "observed"), j.get("depth_quality", 1.), j.get("age_s", 0.))
                       for name, j in row["joints"].items()}
             self.recorded_events = tuple(HitEvent(**e) for e in row.get("events", []))
-            return SkeletonFrame(row["frame_id"], row["timestamp_s"], joints)
+            self.last_hand_axes = decode_hand_axes(row.get("hand_axes"))
+            values = row.get("intrinsics")
+            self.intrinsics = decode_intrinsics(values) if values is not None else self._camera_intrinsics
+            return SkeletonFrame(row["frame_id"], row["timestamp_s"], joints, decode_fist_anchors(row),
+                                 row.get("nearby_wrist_depth_m", {}))
         except (KeyError, TypeError) as exc:
             raise ValueError("Malformed pose frame") from exc
+
+
+def open_pose_replay(path, *, intercept=False):
+    if intercept:
+        from .intercept_log import FORMAT, InterceptLogReplaySource
+
+        with Path(path).open(encoding="utf-8") as stream:
+            header = json.loads(stream.readline(2*1024*1024+1))
+        if isinstance(header, dict) and header.get("format") == FORMAT:
+            return InterceptLogReplaySource(path)
+    return PoseReplaySource(path)
 
 
 class RGBDRecorder(_Resource):
@@ -152,9 +199,16 @@ class RGBDRecorder(_Resource):
         for name, array in ((color, frame.color_rgb), (depth, frame.depth_m)):
             with (self.directory/name).open("xb") as stream:
                 np.save(stream, array, allow_pickle=False)
-        self.stream.write(_dump({"frame_id": frame.frame_id, "timestamp_s": frame.timestamp_s,
+        row = {"frame_id": frame.frame_id, "timestamp_s": frame.timestamp_s,
             "intrinsics": asdict(frame.intrinsics), "color": color, "depth": depth,
-            "actions": list(actions)}))
+            "actions": list(actions)}
+        if frame.host_pair_delta_s is not None:
+            row["host_pair_delta_s"] = frame.host_pair_delta_s
+        for name in ("depth_frame_index", "depth_timestamp_us"):
+            value = getattr(frame, name)
+            if value is not None:
+                row[name] = value
+        self.stream.write(_dump(row))
         self.index += 1
 
     def close(self): self.stream.close()
@@ -204,14 +258,14 @@ class RGBDReplaySource(_Reader):
         if row is None: return None
         self._identity(row)
         try:
-            values = dict(row["intrinsics"])
-            values["distortion"] = tuple(values.get("distortion", ()))
-            intrinsics = Intrinsics(**values)
+            intrinsics = decode_intrinsics(row["intrinsics"])
             shape = (intrinsics.height, intrinsics.width)
             color = self._array(row["color"], (*shape, 3), color=True)
             depth = self._array(row["depth"], shape)
             if not np.isfinite(depth).all():
                 raise ValueError("Recording depth contains non-finite values")
-            return RGBDFrame(row["frame_id"], row["timestamp_s"], color, depth, intrinsics)
+            return RGBDFrame(row["frame_id"], row["timestamp_s"], color, depth, intrinsics,
+                             host_pair_delta_s=row.get("host_pair_delta_s"),
+                             depth_frame_index=row.get("depth_frame_index"), depth_timestamp_us=row.get("depth_timestamp_us"))
         except (KeyError, TypeError) as exc:
             raise ValueError("Malformed RGB-D frame") from exc

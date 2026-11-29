@@ -1,15 +1,11 @@
-# 第三方依赖与模型
+# 第三方来源
 
-本项目实现交互系统，不声称提出新的骨架追踪或姿态估计算法。
-
-| 组件 | 使用方式 | 来源 |
+| 组件 | 用途 | 来源 |
 | --- | --- | --- |
-| Orbbec Python SDK | RGB-D、同步、软件对齐、标定 | [官方仓库](https://github.com/orbbec/pyorbbecsdk/tree/v2-main) |
-| MediaPipe Pose Landmarker | 预训练姿态检测与人体分割 | [官方文档及模型卡](https://developers.google.com/edge/mediapipe/solutions/vision/pose_landmarker) |
-| Open3D | 三维显示 | [官方文档](https://www.open3d.org/docs/release/) |
-| OpenCV | 显式 LAB3 风格体验采集、图像解码、标定反投影与面板 | [官方文档](https://docs.opencv.org/4.x/) |
-| NumPy / pytest | 数值计算与测试 | [NumPy](https://numpy.org/doc/) / [pytest](https://docs.pytest.org/) |
+| Orbbec Astra OpenNI SDK | Astra 深度流与标定 | [Orbbec OpenNI SDK](https://github.com/orbbec/OpenNI_SDK) |
+| MediaPipe Pose / Hand Landmarker | 姿态与手部关键点 | [Pose](https://developers.google.com/edge/mediapipe/solutions/vision/pose_landmarker) · [Hand](https://developers.google.com/edge/mediapipe/solutions/vision/hand_landmarker) |
+| OpenCV / NumPy / ONNX Runtime | 图像处理、数值计算和模型推理 | [OpenCV](https://opencv.org/) · [NumPy](https://numpy.org/) · [ONNX Runtime](https://onnxruntime.ai/) |
+| Unity 与 URP | 场景、渲染和交互显示 | [Unity Manual](https://docs.unity3d.com/Manual/) |
+| Adobe Mixamo X Bot | 原关卡角色和骨架绑定 | [Adobe Mixamo FAQ](https://helpx.adobe.com/creative-cloud/faq/mixamo-faq.html) |
 
-版本固定于 `pyproject.toml`，安装包、SDK 及模型各自保留其原有许可。模型从 Google 官方版本化地址显式下载，不随 Git 再分发。引用与使用不等于取得重新授权；团队发布二进制、模型或 SDK 文件前须核对对应分发条件。
-
-演示轨迹、默认配置和测试夹具由本项目生成，不包含真实人像、付费素材或第三方角色模型。
+Mixamo FBX 随本机工程配置导入，仓库保留其 Unity 导入配置。MediaPipe 权重和 OpenNI 运行库也由本机准备，具体路径见 [运行与构建](RUNNING.md)。第三方组件及素材适用各自的许可。

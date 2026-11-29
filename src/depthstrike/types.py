@@ -11,6 +11,13 @@ if TYPE_CHECKING:
 import numpy as np
 
 
+DEPTH_ONLY_REASONS = {
+    "invalid_depth", "insufficient_depth", "outside_person", "depth_discontinuity", "missing_mask",
+    "wrist_surface_ambiguous", "below_depth_range", "above_depth_range", "depth_reacquire_unconfirmed",
+}
+WRIST_DEPTH_HOLE_REASONS = frozenset({"invalid_depth", "insufficient_depth", "depth_discontinuity"})
+
+
 def vector3(value) -> np.ndarray:
     result = np.asarray(value, dtype=float)
     if result.shape != (3,) or not np.isfinite(result).all():
@@ -46,6 +53,9 @@ class RGBDFrame:
     # Live calibrated deprojection; recordings retain full calibration instead.
     deproject: Callable[[float, float, float], np.ndarray] | None = field(
         default=None, compare=False, repr=False)
+    host_pair_delta_s: float | None = None
+    depth_frame_index: int | None = None
+    depth_timestamp_us: int | None = None
 
     def __post_init__(self):
         shape = (self.intrinsics.height, self.intrinsics.width)
@@ -54,6 +64,13 @@ class RGBDFrame:
             raise ValueError("Aligned RGB/depth dimensions or dtypes do not match intrinsics")
         if self.frame_id < 0 or not np.isfinite(self.timestamp_s) or self.timestamp_s < 0:
             raise ValueError("Invalid frame identity or timestamp")
+        if self.host_pair_delta_s is not None and (
+                isinstance(self.host_pair_delta_s, bool) or not np.isfinite(self.host_pair_delta_s)
+                or self.host_pair_delta_s < 0):
+            raise ValueError("Invalid host color/depth delivery interval")
+        if any(value is not None and (type(value) is not int or value < 0)
+               for value in (self.depth_frame_index, self.depth_timestamp_us)):
+            raise ValueError("Invalid native depth frame identity or timestamp")
 
 
 @dataclass(frozen=True)
@@ -92,15 +109,82 @@ class Joint3D:
         return self.position is not None and self.provenance != "predicted"
 
 
+FIST_ANCHOR_MAX_AGE_S = .15
+
+
+@dataclass(frozen=True)
+class FistAnchor:
+    """Delayed hand-surface measurement or independently identified wrist."""
+
+    frame_id: int
+    timestamp_s: float
+    center_m: tuple[float, float, float] | None
+    wrist_m: tuple[float, float, float] | None = None
+    elbow_m: tuple[float, float, float] | None = None
+    crossing_verified: bool = False
+    wrist_independent: bool = False
+
+    def __post_init__(self):
+        if type(self.frame_id) is not int or self.frame_id < 0 or not np.isfinite(self.timestamp_s) or self.timestamp_s < 0:
+            raise ValueError("Invalid fist anchor identity or timestamp")
+        if type(self.crossing_verified) is not bool or (self.crossing_verified and self.wrist_m is None):
+            raise ValueError("Verified crossing anchors require a measured wrist")
+        if type(self.wrist_independent) is not bool or (self.wrist_independent and
+                (self.wrist_m is None or self.elbow_m is None)):
+            raise ValueError("Independent wrist anchors require a verified wrist and elbow")
+        if self.center_m is None and not (self.crossing_verified or self.wrist_independent):
+            raise ValueError("An anchor without a fist center requires a verified wrist")
+        for name in ("center_m", "wrist_m", "elbow_m"):
+            point = getattr(self, name)
+            if point is not None:
+                object.__setattr__(self, name, tuple(map(float, vector3(point))))
+
+
 @dataclass(frozen=True)
 class SkeletonFrame:
     frame_id: int
     timestamp_s: float
     joints: dict[str, Joint3D]
+    fist_anchors: dict[str, FistAnchor] = field(default_factory=dict)
+    nearby_wrist_depth_m: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.frame_id < 0 or not np.isfinite(self.timestamp_s) or self.timestamp_s < 0:
             raise ValueError("Invalid skeleton identity or timestamp")
+        if (not isinstance(self.nearby_wrist_depth_m, dict) or self.nearby_wrist_depth_m.keys() - {"left", "right"}
+                or any(type(depth) not in (int, float) or not np.isfinite(depth) or depth <= 0
+                       for depth in self.nearby_wrist_depth_m.values())):
+            raise ValueError("Invalid nearby wrist depth")
+
+
+ARM_JOINT_NAMES = tuple(f"{side}_{joint}" for side in ("left", "right")
+                        for joint in ("shoulder", "elbow", "wrist"))
+
+
+@dataclass(frozen=True)
+class ArmJointObservation:
+    uv: tuple[float, float] | None
+    xyz_m: tuple[float, float, float] | None
+    valid_xyz: tuple[bool, bool, bool]
+    image_confidence: float
+    depth_quality: float
+    identity_confidence: float | None
+    source: str | None
+    provenance: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class ArmObservationFrame:
+    frame_id: int
+    timestamp_s: float
+    intrinsics: Intrinsics | None
+    joints: dict[str, ArmJointObservation]
+    break_before: bool
+    host_pair_delta_s: float | None = None
+    fist_centers_m: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    fist_anchors: dict[str, FistAnchor] = field(default_factory=dict)
+    nearby_wrist_depth_m: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -124,6 +208,20 @@ class Target:
 
 
 @dataclass(frozen=True)
+class WristReading:
+    landmark: Landmark | None
+    depth_joint: Joint3D | None
+    detector: str | None = None
+
+
+@dataclass(frozen=True)
+class ReachHoldProgress:
+    held_s: float | None
+    forward_m: float | None
+    restarted_after_motion: bool
+
+
+@dataclass(frozen=True)
 class SceneState:
     skeleton: SkeletonFrame | None
     targets: tuple[Target, ...]
@@ -139,10 +237,30 @@ class SceneState:
     diagnostics: dict[str, str] = field(default_factory=dict)
     challenge: dict | None = None
     display_joints: dict[str, Joint3D] = field(default_factory=dict)
+    intercept: dict | None = None
+    intrinsics: Intrinsics | None = None
+    wrist_readings: dict[str, WristReading] = field(default_factory=dict)
+    arm_display: dict | None = None
+    timeout_reason: str | None = None
+    next_target_in_s: float | None = None
+    reach_progress: dict[str, ReachHoldProgress] = field(default_factory=dict)
+    wrist_visual: dict[str, Joint3D] = field(default_factory=dict)
+    hand_axes: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    depth_warnings: dict[str, str] = field(default_factory=dict)
+    intercept_guidance_hand: str | None = None
+    strike_guide: dict | None = None
+
+    @property
+    def presentation_joints(self):
+        return {**self.display_joints, **{f"{hand}_wrist": joint for hand, joint in self.wrist_visual.items()}}
 
 
 class FrameTimeout(TimeoutError):
     """Temporary live input loss, not EOF."""
+
+    def __init__(self, *args, reason="unspecified"):
+        super().__init__(*args)
+        self.reason = reason
 
 
 class DepthStrikeError(RuntimeError):

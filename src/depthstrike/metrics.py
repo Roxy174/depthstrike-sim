@@ -1,5 +1,5 @@
 """Bounded, software-clock diagnostics; never a sensor-to-display latency claim."""
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager
 import json
 import math
@@ -16,6 +16,11 @@ class StageMetrics:
         self.clock, self.capacity = clock, capacity
         self._samples, self._counts, self._failed = {}, {}, {}
         self.session = {"frames": 0, "timeouts": 0}
+        self._timeout_reasons = Counter()
+
+    def record_timeout(self, reason):
+        self.session["timeouts"] += 1
+        self._timeout_reasons[reason] += 1
 
     def record(self, name: str, duration_s: float, *, failed=False):
         if not isinstance(name, str) or not name or not math.isfinite(duration_s) or duration_s < 0:
@@ -35,9 +40,14 @@ class StageMetrics:
             self.record(name, max(0., self.clock() - started), failed=failed)
 
     def snapshot(self):
-        return {"sampling": "last_n_per_stage", "capacity": self.capacity, "session": dict(self.session),
+        session = dict(self.session)
+        if self._timeout_reasons:
+            session["timeout_reasons"] = dict(self._timeout_reasons)
+        return {"sampling": "last_n_per_stage", "capacity": self.capacity, "session": session,
                 "clock": "software_monotonic", "unit": "s",
-                "nested_stages": {"read": ["capture", "pose", "fusion"]},
+                "nested_stages": {"read": ["capture", "pose", "fusion", *(
+                    stage for stage in ("hand", "hand_fusion", "depth_foreground", "tapnextpp", "edgetam")
+                    if stage in self._samples)]},
                 "frame_total_excludes": ["replay_wait", "event_poll_before_read"],
                 "read_includes_timeouts_and_eof": True,
                 "stages": {name: {"total_count": self._counts[name], "retained_count": len(values),

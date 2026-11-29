@@ -1,0 +1,11 @@
+newmtl lining
+Kd 1.0 1.0 1.0
+
+newmtl cuff
+Kd 1.0 1.0 1.0
+
+newmtl padding
+Kd 1.0 1.0 1.0
+
+newmtl strap
+Kd 1.0 1.0 1.0
