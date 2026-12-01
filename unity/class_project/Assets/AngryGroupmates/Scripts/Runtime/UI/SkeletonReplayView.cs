@@ -21,6 +21,11 @@ namespace AngryGroupmates
         private const string ProbeImageOption = "--depthstrike-replay-probe-image";
         private const string ProbePlaybackOption = "--depthstrike-replay-probe-playback";
         private const string ProbeCurveOption = "--depthstrike-replay-probe-curve";
+        private const float ShoulderRadiusM = .10f;
+        private const float ShoulderSpeedMPerSecond = .60f;
+        private const float ElbowTurnDegPerSecond = 240f;
+        private const float MinimumElbowSpanM = .085f;
+        private const float MinimumBendDirectionM = .025f;
         private const float SidebarWidth = 352f;
         private const float HeaderHeight = 72f;
         private const float FooterHeight = 126f;
@@ -147,6 +152,13 @@ namespace AngryGroupmates
             public bool Any => Shoulder.Valid || Elbow.Valid || Wrist.Valid || Fist.Valid;
         }
 
+        private struct ElbowBend
+        {
+            public bool Valid;
+            public Vector3 Axis, Pole;
+            public float Along, Radius;
+        }
+
         private sealed class Bone
         {
             public Transform Solid;
@@ -173,6 +185,8 @@ namespace AngryGroupmates
         private readonly Dictionary<string, float> birdModelRadii = new Dictionary<string, float>();
         private readonly List<Material> materials = new List<Material>();
         private ReplayData data;
+        private Point[,] shoulderTrack;
+        private Point[,] elbowTrack;
         private string replayPath, loadError;
         private double clock, wholeStart, duration, maxGap;
         private int selectedEvent = -1, exactFrame = -1, shownIndex = -1, speedIndex;
@@ -421,6 +435,8 @@ namespace AngryGroupmates
                 if (events.Count > 0) duration = Math.Max(duration, events[events.Count - 1].t);
                 maxGap = Finite(parsed.max_gap_s) && parsed.max_gap_s > 0 ? parsed.max_gap_s : .12;
                 wholeStart = FindRoundStart(parsed.frames);
+                shoulderTrack = BuildShoulderTrack(parsed.frames, maxGap);
+                elbowTrack = BuildElbowTrack(parsed.frames, shoulderTrack, maxGap);
                 data = parsed;
             }
             catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException ||
@@ -467,6 +483,166 @@ namespace AngryGroupmates
             Wrist = At(a?.wrist, b?.wrist, amount),
             Fist = At(a?.fist, b?.fist, amount),
         };
+
+        private static Vector3? ShoulderAnchor(Frame[] frames, int start, int end, int side)
+        {
+            var xs = new List<float>(24);
+            var ys = new List<float>(24);
+            var zs = new List<float>(24);
+            for (int i = start; i < end && xs.Count < 24; ++i)
+            {
+                Point point = ReadPoint(GetArm(frames[i].arms, side)?.shoulder);
+                if (point.State != Provenance.Measured) continue;
+                xs.Add(point.Position.x);
+                ys.Add(point.Position.y);
+                zs.Add(point.Position.z);
+            }
+            float Median(List<float> values)
+            {
+                values.Sort();
+                return (values[(values.Count - 1) / 2] + values[values.Count / 2]) * .5f;
+            }
+            return xs.Count == 0 ? null : new Vector3(Median(xs), Median(ys), Median(zs));
+        }
+
+        private static Point[,] BuildShoulderTrack(Frame[] frames, double gapLimit)
+        {
+            var track = new Point[frames.Length, 2];
+            for (int start = 0; start < frames.Length;)
+            {
+                int end = start + 1;
+                while (end < frames.Length && frames[end].round == frames[start].round) ++end;
+                int opening = start;
+                while (opening < end && !string.Equals(frames[opening].status, "RUNNING",
+                           StringComparison.OrdinalIgnoreCase)) ++opening;
+                if (opening == end) opening = start;
+                for (int side = 0; side < 2; ++side)
+                {
+                    Vector3? reference = ShoulderAnchor(frames, opening, end, side)
+                        ?? ShoulderAnchor(frames, start, opening, side);
+                    if (!reference.HasValue) continue;
+                    Vector3 anchor = reference.Value;
+                    Point previous = default;
+                    for (int i = start; i < end; ++i)
+                    {
+                        Point point = ReadPoint(GetArm(frames[i].arms, side)?.shoulder);
+                        if (point.State == Provenance.Measured)
+                        {
+                            Vector3 target = anchor + Vector3.ClampMagnitude(point.Position - anchor, ShoulderRadiusM);
+                            if (previous.Valid)
+                            {
+                                double delta = frames[i].t - frames[i - 1].t;
+                                float dt = frames[i].break_before || delta > gapLimit ? 0f : (float)delta;
+                                target = Vector3.Lerp(previous.Position, target, 1f - Mathf.Exp(-dt / .10f));
+                                target = Vector3.MoveTowards(previous.Position, target, dt * ShoulderSpeedMPerSecond);
+                            }
+                            previous = new Point(target, Provenance.Measured);
+                        }
+                        else if (previous.Valid)
+                        {
+                            previous = new Point(previous.Position, Provenance.Held);
+                        }
+                        track[i, side] = previous;
+                    }
+                }
+                start = end;
+            }
+            return track;
+        }
+
+        private static Vector3 ElbowPole(Vector3 axis, Vector3 direction)
+        {
+            Vector3 projected = Vector3.ProjectOnPlane(direction, axis);
+            if (projected.sqrMagnitude > 1e-6f) return projected.normalized;
+            projected = Vector3.ProjectOnPlane(Vector3.down, axis);
+            return projected.sqrMagnitude > 1e-6f
+                ? projected.normalized : Vector3.ProjectOnPlane(Vector3.forward, axis).normalized;
+        }
+
+        private static Vector3 TransportElbowPole(Vector3 axis, Vector3 previousAxis, Vector3 previousPole)
+        {
+            Vector3 direction = Vector3.Dot(previousAxis, axis) > -.95f
+                ? Quaternion.FromToRotation(previousAxis, axis) * previousPole : previousPole;
+            return ElbowPole(axis, direction);
+        }
+
+        private static Point StabilizeElbow(Point shoulder, Point wrist, Point elbow, float dt, ref ElbowBend bend)
+        {
+            if (!shoulder.Valid || !wrist.Valid || (!bend.Valid && !elbow.Valid)) return default;
+            Vector3 span = wrist.Position - shoulder.Position;
+            float length = span.magnitude;
+            bool axisReliable = length >= MinimumElbowSpanM;
+            Vector3 axis = axisReliable ? span / length : bend.Valid ? bend.Axis : Vector3.forward;
+            Vector3 center = (wrist.Position + shoulder.Position) * .5f;
+            Vector3 offset = elbow.Position - center;
+            float measuredAlong = Vector3.Dot(offset, axis);
+            Vector3 radial = offset - measuredAlong * axis;
+            bool update = elbow.Valid && elbow.State != Provenance.Held;
+            bool measured = update && elbow.State == Provenance.Measured;
+            // Limits apply relative to the moving shoulder and wrist, so a punch
+            // can extend quickly even while the bend direction stays continuous.
+            float alongLimit = .25f * length;
+            float targetAlong = Mathf.Clamp(measuredAlong, -alongLimit, alongLimit);
+            float targetRadius = Mathf.Min(radial.magnitude, .22f);
+            bool directionReliable = update && axisReliable && targetRadius >= MinimumBendDirectionM;
+            Vector3 pole = bend.Valid
+                ? TransportElbowPole(axis, bend.Axis, bend.Pole)
+                : ElbowPole(axis, directionReliable ? radial : Vector3.down);
+            float along = bend.Valid ? bend.Along : targetAlong;
+            float radius = bend.Valid ? bend.Radius : targetRadius;
+            if (bend.Valid && update)
+            {
+                float speed = measured ? 1.8f : .75f;
+                along = Mathf.MoveTowards(along, targetAlong, dt * speed);
+                radius = Mathf.MoveTowards(radius, targetRadius, dt * speed);
+                if (directionReliable)
+                {
+                    float turn = Vector3.SignedAngle(pole, radial, axis);
+                    // An inferred point on the opposite side cannot replace a
+                    // previously established bend plane during an occlusion.
+                    if (measured || Mathf.Abs(turn) <= 90f)
+                    {
+                        float limit = (measured ? ElbowTurnDegPerSecond : 100f) * dt;
+                        pole = Quaternion.AngleAxis(Mathf.Clamp(turn, -limit, limit), axis) * pole;
+                    }
+                }
+            }
+            along = Mathf.Clamp(along, -alongLimit, alongLimit);
+            bend = new ElbowBend { Valid = true, Axis = axis, Pole = pole, Along = along, Radius = radius };
+            Provenance state = update ? elbow.State : Provenance.Held;
+            return new Point(center + axis * along + pole * radius, state);
+        }
+
+        private static Point[,] BuildElbowTrack(Frame[] frames, Point[,] shoulders, double gapLimit)
+        {
+            var track = new Point[frames.Length, 2];
+            for (int side = 0; side < 2; ++side)
+            {
+                ElbowBend bend = default;
+                for (int i = 0; i < frames.Length; ++i)
+                {
+                    bool sameRound = i > 0 && frames[i - 1].round == frames[i].round;
+                    if (!sameRound) bend = default;
+                    double delta = sameRound ? frames[i].t - frames[i - 1].t : 0.0;
+                    float dt = frames[i].break_before || delta > gapLimit ? 0f : (float)delta;
+                    Arm arm = GetArm(frames[i].arms, side);
+                    track[i, side] = StabilizeElbow(shoulders[i, side], ReadPoint(arm?.wrist),
+                        ReadPoint(arm?.elbow), dt, ref bend);
+                }
+            }
+            return track;
+        }
+
+        private static Point SampleDisplayPoint(Point[,] track, int index, int side, Frame next, float amount)
+        {
+            Point a = track[index, side];
+            if (!a.Valid || next == null) return a;
+            Point b = track[index + 1, side];
+            return b.Valid ? new Point(Vector3.LerpUnclamped(a.Position, b.Position, amount), a.State) : a;
+        }
+
+        private static Point ShoulderMarker(Point shoulder) =>
+            shoulder.Valid ? new Point(shoulder.Position, Provenance.Measured) : default;
 
         private static double FindRoundStart(Frame[] frames)
         {
@@ -979,11 +1155,12 @@ namespace AngryGroupmates
 
         private void DrawArm(ArmView view, Pose pose, bool raw)
         {
-            DrawJoint(view, 0, pose.Shoulder, .056f, raw);
+            Point shoulder = raw ? pose.Shoulder : ShoulderMarker(pose.Shoulder);
+            DrawJoint(view, 0, shoulder, .056f, raw);
             DrawJoint(view, 1, pose.Elbow, .048f, raw);
             DrawJoint(view, 2, pose.Wrist, .038f, raw);
             DrawJoint(view, 3, pose.Fist, .042f, raw);
-            DrawBone(view.Bones[0], pose.Shoulder, pose.Elbow, raw ? .008f : .027f);
+            DrawBone(view.Bones[0], shoulder, pose.Elbow, raw ? .008f : .027f);
             DrawBone(view.Bones[1], pose.Elbow, pose.Wrist, raw ? .007f : .023f);
             DrawBone(view.Bones[2], pose.Wrist, pose.Fist, raw ? .006f : .011f);
             if (view.Tag != null)
@@ -1004,6 +1181,10 @@ namespace AngryGroupmates
             for (int side = 0; side < 2; ++side)
             {
                 sampled[side] = gap ? default : SampleArm(GetArm(a.arms, side), GetArm(b?.arms, side), amount);
+                if (clock >= a.t - 1e-7)
+                    sampled[side].Shoulder = SampleDisplayPoint(shoulderTrack, shownIndex, side, b, amount);
+                if (!gap)
+                    sampled[side].Elbow = SampleDisplayPoint(elbowTrack, shownIndex, side, b, amount);
                 Pose raw = !showRaw || gap ? default : SampleArm(GetArm(a.observed, side), GetArm(b?.observed, side), amount);
                 if (side == 0) rawLeft = raw;
                 else rawRight = raw;
@@ -1011,7 +1192,7 @@ namespace AngryGroupmates
                 DrawArm(rawArms[side], raw, true);
                 DrawTrail(side);
             }
-            DrawBone(shoulderBand, sampled[0].Shoulder, sampled[1].Shoulder, .022f);
+            DrawBone(shoulderBand, ShoulderMarker(sampled[0].Shoulder), ShoulderMarker(sampled[1].Shoulder), .022f);
             DrawBone(rawShoulderBand, rawLeft.Shoulder, rawRight.Shoulder, .0065f);
             ProjectLabel(scaleTag, scaleLabelPoint, true);
             DrawTarget(a, b, amount);
@@ -1492,7 +1673,7 @@ namespace AngryGroupmates
             Block(legend, "Right Arm Key", RightColor, 94, 17, 11, 4);
             Label(legend, "右臂", 14, RightColor, 112, 0, 48, LegendHeight);
             Block(legend, "Legend Separator", Rule, 162, 9, 1, 20);
-            Label(legend, "实线 实测    虚线 含保持或预测    空心 保持    方块 拳心",
+            Label(legend, "肩肘 稳定显示    虚线 含保持或预测    空心 保持    方块 拳心",
                 14, TextMuted, 177, 0, 410, LegendHeight);
         }
 
@@ -2023,6 +2204,118 @@ namespace AngryGroupmates
             completed(fps >= 30.0 && transitions > 0);
         }
 
+        private void CheckShoulderProbe()
+        {
+            Frame FrameWithShoulder(double t, int round, float x, string state = "measured", bool gapBefore = false) =>
+                new Frame { t = t, round = round, status = "RUNNING", break_before = gapBefore,
+                    arms = new Arms { left = new Arm { shoulder = new Joint { p = new[] { x, 0f, 1f }, state = state } } } };
+            Frame[] fixture =
+            {
+                FrameWithShoulder(0.0, 1, 0f),
+                FrameWithShoulder(.04, 1, 0f),
+                FrameWithShoulder(.08, 1, .4f),
+                FrameWithShoulder(.12, 1, .9f, "predicted"),
+                FrameWithShoulder(.16, 1, 0f, "missing"),
+                FrameWithShoulder(.30, 1, .4f, gapBefore: true),
+                FrameWithShoulder(.34, 1, 0f),
+                FrameWithShoulder(.38, 2, 0f, "missing"),
+                FrameWithShoulder(.42, 2, .6f),
+            };
+            Point[,] test = BuildShoulderTrack(fixture, .12);
+            float displacement = test[2, 0].Position.x;
+            if (displacement <= 0f || displacement > ShoulderSpeedMPerSecond * .04f ||
+                test[3, 0].State != Provenance.Held || test[4, 0].State != Provenance.Held ||
+                test[5, 0].Position != test[2, 0].Position || test[6, 0].Position.x >= displacement ||
+                test[7, 0].Valid || test[8, 0].Position.x != .6f || test[8, 1].Valid)
+                throw new InvalidOperationException("Shoulder motion limit, gap continuity, or round reset.");
+
+            int held = 0;
+            float peak = 0f;
+            for (int i = 0; i < data.frames.Length; ++i)
+            {
+                for (int side = 0; side < 2; ++side)
+                {
+                    Point current = shoulderTrack[i, side];
+                    if (current.State == Provenance.Held) ++held;
+                    if (i == 0 || data.frames[i - 1].round != data.frames[i].round) continue;
+                    Point previous = shoulderTrack[i - 1, side];
+                    if (!previous.Valid) continue;
+                    float step = Vector3.Distance(previous.Position, current.Position);
+                    double dt = Continuous(data.frames[i - 1], data.frames[i])
+                        ? data.frames[i].t - data.frames[i - 1].t : 0.0;
+                    if (!current.Valid || step > ShoulderSpeedMPerSecond * dt + .00001)
+                        throw new InvalidOperationException("Shoulder track broke continuity or exceeded speed limit.");
+                    if (dt > 0.0) peak = Mathf.Max(peak, (float)(step / dt));
+                }
+            }
+            Debug.Log($"[SkeletonReplay] SHOULDER PASSED: {held} held samples, peak {peak:0.000} m/s.");
+        }
+
+        private void CheckElbowProbe()
+        {
+            Point Measured(Vector3 position) => new Point(position, Provenance.Measured);
+            var bend = new ElbowBend();
+            Point shoulder = Measured(Vector3.zero), wrist = Measured(Vector3.forward * .40f);
+            Point low = Measured(new Vector3(0f, -.12f, .20f));
+            Point high = Measured(new Vector3(0f, .12f, .20f));
+            Point first = StabilizeElbow(shoulder, wrist, low, .04f, ref bend);
+            Vector3 originalPole = bend.Pole;
+            Point inferred = StabilizeElbow(shoulder, wrist, new Point(high.Position, Provenance.Predicted),
+                .04f, ref bend);
+            if (inferred.Position != first.Position || inferred.State != Provenance.Predicted)
+                throw new InvalidOperationException("An inferred elbow flipped the existing bend plane.");
+            StabilizeElbow(shoulder, wrist, high, .04f, ref bend);
+            float angle = Vector3.Angle(originalPole, bend.Pole);
+            if (angle < .1f || angle > ElbowTurnDegPerSecond * .04f + .01f)
+                throw new InvalidOperationException("Measured elbow reversal exceeded the angular rate limit.");
+            Vector3 turn = bend.Pole;
+            Point straight = Measured(new Vector3(0f, .006f, .20f));
+            StabilizeElbow(shoulder, wrist, straight, .04f, ref bend);
+            if (Vector3.Angle(turn, bend.Pole) > .05f || bend.Radius >= .12f)
+                throw new InvalidOperationException("Near-extension should retain bend direction while reducing flex.");
+            Point recovered = StabilizeElbow(shoulder, Measured(Vector3.forward * .49f), default, .04f, ref bend);
+            if (!recovered.Valid || recovered.State != Provenance.Held || recovered.Position.z < .24f)
+                throw new InvalidOperationException("Missing elbow should follow the moving endpoints in the held plane.");
+
+            float Peak(bool stable, out int flips)
+            {
+                float peak = 0f;
+                flips = 0;
+                for (int side = 0; side < 2; ++side)
+                {
+                    Vector3 previousAxis = default, previousPole = default;
+                    bool previousValid = false;
+                    for (int i = 0; i < data.frames.Length; ++i)
+                    {
+                        Arm arm = GetArm(data.frames[i].arms, side);
+                        Point s = shoulderTrack[i, side], w = ReadPoint(arm?.wrist);
+                        Point e = stable ? elbowTrack[i, side] : ReadPoint(arm?.elbow);
+                        Vector3 span = w.Position - s.Position;
+                        bool valid = s.Valid && w.Valid && e.Valid && span.magnitude >= MinimumElbowSpanM;
+                        Vector3 axis = span.normalized;
+                        Vector3 pole = Vector3.ProjectOnPlane(e.Position - s.Position, axis);
+                        valid &= pole.magnitude >= MinimumBendDirectionM;
+                        if (valid && previousValid && Continuous(data.frames[i - 1], data.frames[i]))
+                        {
+                            float delta = Vector3.Angle(TransportElbowPole(axis, previousAxis, previousPole), pole);
+                            peak = Mathf.Max(peak, delta);
+                            if (delta > 40f) ++flips;
+                            if (stable && delta > ElbowTurnDegPerSecond * (data.frames[i].t - data.frames[i - 1].t) + .10)
+                                throw new InvalidOperationException("Replay elbow track exceeded its measured turn limit.");
+                        }
+                        previousValid = valid;
+                        previousAxis = axis;
+                        previousPole = pole.normalized;
+                    }
+                }
+                return peak;
+            }
+
+            float originalPeak = Peak(false, out int originalFlips);
+            float limitedPeak = Peak(true, out int limitedFlips);
+            Debug.Log($"[SkeletonReplay] ELBOW PASSED: {originalFlips}->{limitedFlips} turns over 40 deg, peak {originalPeak:0.0}->{limitedPeak:0.0} deg/frame.");
+        }
+
         private void CheckProbe()
         {
             void Require(bool condition, string description)
@@ -2031,6 +2324,8 @@ namespace AngryGroupmates
             }
 
             Require(ToWorld(new[] { .1f, .2f, .3f }) == new Vector3(.1f, -.2f, .3f), "Camera axes");
+            CheckShoulderProbe();
+            CheckElbowProbe();
             playing = false;
             int referenceFrame = Mathf.Clamp(FrameAt(wholeStart), 0, Math.Max(0, data.frames.Length - 2));
             exactFrame = referenceFrame;

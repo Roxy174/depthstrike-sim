@@ -29,6 +29,8 @@ namespace AngryGroupmates
         private const float VisibleFistStep = .085f;
         private const float VisibleElbowSpeed = 4.8f;
         private const float VisibleElbowStep = .065f;
+        private const float ObservedElbowHoldSeconds = .16f;
+        private const float ObservedElbowReturnSpeed = .9f;
         private const string FistResource = "DepthStrike/Fists/";
         private const string SleeveProfileResource = "DepthStrike/CompetitionGloves/arm_";
         // The asset starts at the wrist. The holder remains centred at the game contact point.
@@ -61,8 +63,12 @@ namespace AngryGroupmates
             public Vector3 RenderShoulderWorld;
             public Vector3 RenderElbowWorld;
             public Vector3 ObservedElbowWorld;
+            public Vector3 ObservedElbowShoulderOffset;
             public float ObservedElbowAt = float.NegativeInfinity;
             public float ObservedElbowAge;
+            public bool RecoveringObservedElbow;
+            public Vector3 SleeveEndpointShoulder;
+            public Vector3 SleeveEndpointWrist;
             public Vector3 PredictedElbowWorld;
             public float PredictedElbowAt = float.NegativeInfinity;
             public string SleeveElbowSource = "reconstructed";
@@ -377,6 +383,7 @@ namespace AngryGroupmates
             foreground.gameObject.SetActive(FirstPerson);
             leftMotion.HasSleeveBend = rightMotion.HasSleeveBend = false;
             leftMotion.ObservedElbowAt = rightMotion.ObservedElbowAt = float.NegativeInfinity;
+            leftMotion.RecoveringObservedElbow = rightMotion.RecoveringObservedElbow = false;
             leftMotion.PredictedElbowAt = rightMotion.PredictedElbowAt = float.NegativeInfinity;
             if (FirstPerson) UpdateGloves();
         }
@@ -640,7 +647,13 @@ namespace AngryGroupmates
                 // The independently validated hinge can remain measured while the wrist or shoulder is occluded.
                 if (source.Adapter.Intercept?.product_round == true && SnapshotProtocol.IsVector3(arm.observed_elbow_m))
                 {
-                    motion.ObservedElbowWorld = SnapshotProtocol.ToWorld(arm.observed_elbow_m, source.poseCamera);
+                    Vector3 observedElbow = SnapshotProtocol.ToWorld(arm.observed_elbow_m, source.poseCamera);
+                    bool missedElbow = motion.SnapshotAt > motion.ObservedElbowAt ||
+                        snapshotAt - motion.ObservedElbowAt > ObservedElbowHoldSeconds;
+                    if (motion.HasSleeveBend && !float.IsNegativeInfinity(motion.ObservedElbowAt) && missedElbow)
+                        motion.RecoveringObservedElbow = Vector3.Distance(motion.RenderElbowWorld, observedElbow) > .07f;
+                    motion.ObservedElbowWorld = observedElbow;
+                    motion.ObservedElbowShoulderOffset = observedElbow - motion.ReconstructedShoulder;
                     motion.ObservedElbowAt = snapshotAt;
                 }
                 else if (source.Adapter.Intercept?.product_round == true && SnapshotProtocol.IsVector3(arm.predicted_elbow_m))
@@ -979,6 +992,11 @@ namespace AngryGroupmates
         private void ArrangeFirstPersonArm(GloveMotion motion, float side, float dt)
         {
             Transform cameraTransform = sceneCamera.transform;
+            float endpointTravel = Mathf.Max(
+                Vector3.Distance(motion.ShoulderWorld, motion.SleeveEndpointShoulder),
+                Vector3.Distance(motion.WorldPosition, motion.SleeveEndpointWrist));
+            motion.SleeveEndpointShoulder = motion.ShoulderWorld;
+            motion.SleeveEndpointWrist = motion.WorldPosition;
             Vector3 shoulder = cameraTransform.InverseTransformPoint(motion.ShoulderWorld);
             Vector3 elbow = cameraTransform.InverseTransformPoint(motion.ElbowWorld);
             Vector3 wrist = cameraTransform.InverseTransformPoint(motion.WorldPosition);
@@ -1051,8 +1069,7 @@ namespace AngryGroupmates
             // Rotating an IK elbow with the wrist-to-sleeve axis moved a stationary
             // hinge up to 35 cm during folds. Keep a trusted hinge in capture space.
             // A brief depth gap must not let the wrist pick a new bend plane.
-            const float hold = .16f;
-            if (motion.ObservedElbowAge <= hold)
+            if (motion.ObservedElbowAge <= ObservedElbowHoldSeconds)
             {
                 bool observed = motion.SnapshotAt == motion.ObservedElbowAt && motion.ObservedElbowAge < .085f;
                 bool afterPrediction = motion.PredictedElbowAt > motion.ObservedElbowAt;
@@ -1063,6 +1080,13 @@ namespace AngryGroupmates
                 Vector3 goalWorld = predicted ? motion.PredictedElbowWorld : motion.ObservedElbowWorld;
                 float tau = predicted ? .032f : .022f;
                 float maxSpeed = predicted ? 2f : 2.8f;
+                if (motion.RecoveringObservedElbow)
+                {
+                    if (Vector3.Distance(motion.RenderElbowWorld, goalWorld) <= .025f)
+                        motion.RecoveringObservedElbow = false;
+                    else
+                        maxSpeed = ObservedElbowReturnSpeed;
+                }
                 motion.RenderElbowWorld = alreadyRendered
                     ? StepAnchor(motion.RenderElbowWorld, goalWorld, 1f - Mathf.Exp(-dt / tau), maxSpeed * dt)
                     : goalWorld;
@@ -1070,9 +1094,14 @@ namespace AngryGroupmates
             }
             motion.SleeveElbowSource = "reconstructed";
             // After a longer loss smoothly hand the visible hinge back to the anatomical solver.
-            // Bound its absolute travel, including movement of both IK endpoints.
-            float speed = Mathf.Lerp(.45f, 1.25f, Mathf.InverseLerp(hold, .50f, motion.ObservedElbowAge));
-            motion.RenderElbowWorld = Vector3.MoveTowards(motion.RenderElbowWorld, reconstructed, speed * dt);
+            // In a deep fold the last observed bend is more stable than the shoulder-wrist axis.
+            Vector3 retained = motion.ShoulderWorld + motion.ObservedElbowShoulderOffset;
+            Vector3 fallback = Vector3.Lerp(retained, reconstructed, transferBlend);
+            float speed = Mathf.Lerp(.45f, 1.25f,
+                Mathf.InverseLerp(ObservedElbowHoldSeconds, .50f, motion.ObservedElbowAge));
+            // A changing estimate alone should not pull a still sleeve at full speed.
+            float step = Mathf.Min(speed * dt, .30f * dt + .75f * endpointTravel);
+            motion.RenderElbowWorld = Vector3.MoveTowards(motion.RenderElbowWorld, fallback, step);
         }
 
         private bool AcceptWristReturn(GloveMotion motion, Vector3 target, float snapshotAt, int sequence)

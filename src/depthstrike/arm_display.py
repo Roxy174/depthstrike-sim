@@ -84,13 +84,19 @@ class ArmDisplayController:
             anchors = [joints[side + "_" + kind] for kind in ("shoulder", "wrist")]
             anchors = tuple(np.asarray(a.xyz_m) if a.xyz_m is not None and a.depth_quality >= .60 else None
                             for a in anchors)
-            lengths = self.geometry.lengths[side]
+            reference = self.geometry.reference_lengths(side)
+            lengths = reference if reference is not None else self.geometry.lengths[side]
             reliable = joint.depth_quality >= .65 and joint.identity_confidence != 0.
+            if all(anchor is None for anchor in anchors):
+                # A lone elbow can continue a nearby track, but cannot establish
+                # a new depth surface without either end of the arm.
+                reliable &= (hand.elbow_sample is not None and t - hand.elbow_at <= .18
+                             and np.linalg.norm(point - hand.elbow_sample) <= .06)
             for segment, (anchor, length) in enumerate(zip(anchors, lengths)):
                 if anchor is not None:
                     distance = np.linalg.norm(point - anchor)
                     fits = .10 <= distance <= .54
-                    if side in self.geometry.calibrated:
+                    if reference is not None:
                         fits &= abs(distance - length) <= max(.10, .40 * length)
                     # A wrist on the wrong depth surface should not dislodge a
                     # stationary elbow independently supported by the shoulder.
@@ -101,13 +107,14 @@ class ArmDisplayController:
                     reliable &= fits
             if not reliable:
                 hand.elbow_pending = None
-            elif hand.elbow_sample is not None and 0. < t - hand.elbow_at <= .18:
+            elif hand.elbow_sample is not None and t > hand.elbow_at:
                 dt = t - hand.elbow_at
                 motion = max((np.linalg.norm(a - b) for a, b in zip(anchors, hand.elbow_anchors)
                               if a is not None and b is not None), default=0.)
                 # Shoulder travel or a fast wrist can corroborate a rapid swing.
                 # Independent elbow rotation can also be confirmed by its next sample.
-                if np.linalg.norm(point - hand.elbow_sample) > .035 + 1.3 * dt + min(.15, motion):
+                limit = (.035 + 1.3 * dt) if dt <= .18 else .12
+                if np.linalg.norm(point - hand.elbow_sample) > limit + min(.15, motion):
                     pending = hand.elbow_pending
                     reliable = (pending is not None and 0. < t - pending[0] <= .11
                                 and np.linalg.norm(point - pending[1]) <= .035 + 2.5 * (t - pending[0]))

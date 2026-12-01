@@ -28,6 +28,7 @@ class InterceptDemoSource:
         self.layout = reach_layout([self.neutral] * 3, [reach] * 3, config, study=study)
         self.study = study
         self.play_clock = None
+        self.bird_height = None
         self.round_number = 1
         self.schedule = self._schedule()
         self.home = (self.layout.near + self.layout.far) / 2 if study is not None else self.neutral
@@ -65,6 +66,9 @@ class InterceptDemoSource:
         # Rematches reuse calibration and can begin before the scripted warm-up ends.
         if detail.get("product_round") and detail["phase"] == "play":
             self.play_clock = detail["elapsed_s"] + 1 / self.fps
+            reference = detail.get("reference_near_m")
+            if self.config.intercept_bird_level_flight and reference is not None:
+                self.bird_height = reference[1]
 
     def read(self):
         t = self.position / self.fps
@@ -81,6 +85,8 @@ class InterceptDemoSource:
         else:
             time_s = min(t - start, max(self.config.round_duration_s, self.schedule[-1].end_s))
             cue = next((cue for cue in self.schedule if time_s < cue.end_s), self.schedule[-1])
+            if self.bird_height is not None and cue.kind != "bomb":
+                cue = cue.at_height(self.bird_height)
             phase = np.clip((time_s - cue.start_s) / (cue.end_s - cue.start_s), 0, 1)
             progress = max(0., 1. - abs(phase - .48) / .34)
             if cue.opportunity_side:
@@ -154,6 +160,7 @@ class InterceptDemoSource:
         if action == "reset":
             self.position = 0
             self.play_clock = None
+            self.bird_height = None
             if self.config.intercept_bird_seed is not None or self.config.intercept_bird_round_trip:
                 self.round_number += 1
                 self.schedule = self._schedule()

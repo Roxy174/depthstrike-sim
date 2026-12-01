@@ -1,6 +1,7 @@
 """Display-only cues derived from the same metric flight used for scoring."""
 from collections import deque
 from dataclasses import dataclass
+from functools import partial
 from statistics import median
 
 import numpy as np
@@ -13,9 +14,15 @@ class StrikeWindow:
     closes: float
 
 
-def strike_window(cue, radius, band, contact_fraction):
+def strike_window(cue, radius, band, contact_fraction, *, forward_m=0., minimum_depth_m=0.):
     """Find a continuous visit to the calibrated reach, including bends in the flight."""
     strike_time = cue.planned_strike_time_s
+    depth_span = cue.end[2] - cue.start[2]
+    if forward_m > 0. and cue.incoming and cue.uniform and depth_span > 0.:
+        depth_speed = depth_span / (cue.end_s - cue.start_s)
+        earliest_reachable = cue.start_s + (minimum_depth_m - cue.start[2]) / depth_speed
+        earliest_aim = max(cue.earliest_strike_s + .10, earliest_reachable)
+        strike_time -= min(forward_m / depth_speed, max(0., strike_time - earliest_aim))
     anchor = cue.position(strike_time)
     knots = (cue.start_s, *cue.motion_knots(cue.start_s, cue.end_s), cue.end_s)
     intervals = []
@@ -65,8 +72,9 @@ class _Attempt:
 
 
 class StrikeGuide:
-    def __init__(self, max_gap):
+    def __init__(self, max_gap, *, forward_m=0., minimum_depth_m=0.):
         self.max_gap = max_gap
+        self.forward_m, self.minimum_depth_m = forward_m, minimum_depth_m
         self.travel_times = deque(maxlen=7)
         self.warmup = {}
         self.cue = self.window = None
@@ -75,6 +83,9 @@ class StrikeGuide:
         self.feedback = None
         self.feedback_until = -np.inf
         self.radius = self.target_radius = 0.
+        self.disk = False
+        self.band = 0.
+        self.vertical_ratio = 1.
 
     def clear_observations(self):
         self.warmup.clear()
@@ -101,12 +112,18 @@ class StrikeGuide:
                         began = start_depth = None
             self.warmup[side] = stamp, point[2], began, start_depth
 
-    def activate(self, cue, radius, band, target_radius, contact_fraction):
+    def activate(self, cue, radius, band, target_radius, contact_fraction, *, disk=False, vertical_ratio=1.):
         if cue is self.cue:
             return
         self.cue = cue
-        self.window = strike_window(cue, radius, band, contact_fraction) if cue is not None and cue.kind != "bomb" else None
+        self.window = None
+        if cue is not None and cue.kind != "bomb":
+            solver = partial(contact_fraction, disk=True, vertical_ratio=vertical_ratio) if disk else contact_fraction
+            self.window = strike_window(cue, radius, band, solver,
+                                        forward_m=self.forward_m, minimum_depth_m=self.minimum_depth_m)
         self.radius, self.target_radius = radius, target_radius
+        self.disk, self.band = disk, band
+        self.vertical_ratio = vertical_ratio
         self.attempts.clear()
         self.rejected_overlap = False
         if cue is not None and cue.kind == "bomb":
@@ -139,7 +156,8 @@ class StrikeGuide:
         step = float(np.linalg.norm(motion))
         advancing = step >= max(.008, .30 * dt) and motion[2] <= .006 and motion @ (bird - previous) > 0.
         delta = current - bird
-        distance = float(np.linalg.norm(delta)) - self.radius
+        distance = (max(float(np.hypot(delta[0], delta[1] / self.vertical_ratio)) - self.radius, abs(delta[2]) - self.band) if self.disk
+                    else float(np.linalg.norm(delta)) - self.radius)
         # A hand can be short before the bird arrives and spatially wrong once it is in reach.
         ready = elapsed >= self.window.opens
         attempt = self.attempts.get(side)

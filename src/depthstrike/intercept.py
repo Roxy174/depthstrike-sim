@@ -51,6 +51,9 @@ def incoming_lane_at_station(cue, station, layout, calibrated_shoulders, config,
     runout = min(cue.runout_z_m, max(0., min(station[2] - .035, config.max_depth_m - config.target_radius_m) - end[2]))
     if runout:
         end *= (end[2] + runout) / end[2]
+    level = config.intercept_bird_level_flight and cue.kind != "bomb"
+    if level:
+        end[1] = cue.end[1]
     if end[2] > min(station[2] - .035, config.max_depth_m - config.target_radius_m):
         return cue
     if intrinsics is not None:
@@ -61,19 +64,25 @@ def incoming_lane_at_station(cue, station, layout, calibrated_shoulders, config,
     if cue.uniform:
         distance = np.linalg.norm(cue.end - cue.start)
         speed = distance / (cue.end_s - cue.start_s)
-        start_z = max(.12, end[2] - distance * end[2] / np.linalg.norm(end))
+        ray = end[[0, 2]] if level else end
+        start_z = max(.12, end[2] - distance * end[2] / np.linalg.norm(ray))
         start = end * (start_z / end[2])
+        if level:
+            start[1] = end[1]
         if cue.min_approach_s:
             # A shorter runway slows the flight instead of shortening its approach.
             return replace(cue, start=start, end=end, runout_z_m=runout)
         end_s = cue.start_s + np.linalg.norm(end - start) / speed
         return replace(cue, start=start, end=end, end_s=min(cue.end_s, end_s), runout_z_m=runout)
     start_z = max(.12, end[2] - (cue.end[2] - cue.start[2]))
-    return replace(cue, start=end * (start_z / end[2]), end=end)
+    start = end * (start_z / end[2])
+    if level:
+        start[1] = end[1]
+    return replace(cue, start=start, end=end)
 
 
-def contact_fraction(hand_start, hand_end, target_start, target_end, radius, depth_band):
-    """First contact with a moving sphere intersected by a relative Z slab."""
+def contact_fraction(hand_start, hand_end, target_start, target_end, radius, depth_band, *, disk=False, vertical_ratio=1.):
+    """First contact with a moving sphere or disk inside a relative Z slab."""
     if not math.isfinite(depth_band) or depth_band <= 0:
         raise ValueError("Depth band must be finite and positive")
     start = np.asarray(hand_start) - np.asarray(target_start)
@@ -89,19 +98,26 @@ def contact_fraction(hand_start, hand_end, target_start, target_end, radius, dep
         low, high = max(low, enter), min(high, leave)
         if low > high:
             return None
-    local = segment_sphere_intersection(start + low * direction, start + high * direction, (0., 0., 0.), radius)
+    entry, exit = start + low * direction, start + high * direction
+    if disk:
+        entry[2] = exit[2] = 0.
+        entry[1] /= vertical_ratio
+        exit[1] /= vertical_ratio
+    local = segment_sphere_intersection(entry, exit, (0., 0., 0.), radius)
     return None if local is None else low + (high - low) * local
 
 
-def flight_contact_fraction(hand_start, hand_end, bird_start, bird_end, radius, band, knots):
+def flight_contact_fraction(hand_start, hand_end, bird_start, bird_end, radius, band, knots, *,
+                            disk=False, vertical_ratio=1.):
     if not knots:
-        return contact_fraction(hand_start, hand_end, bird_start, bird_end, radius, band)
+        return contact_fraction(hand_start, hand_end, bird_start, bird_end, radius, band,
+                                disk=disk, vertical_ratio=vertical_ratio)
     origin = np.asarray(hand_start)
     motion = np.asarray(hand_end) - origin
     t0, bird0, hand0 = 0., bird_start, origin
     for t1, bird1 in (*knots, (1., bird_end)):
         hand1 = origin + t1 * motion
-        hit = contact_fraction(hand0, hand1, bird0, bird1, radius, band)
+        hit = contact_fraction(hand0, hand1, bird0, bird1, radius, band, disk=disk, vertical_ratio=vertical_ratio)
         if hit is not None:
             return t0 + hit * (t1 - t0)
         t0, bird0, hand0 = t1, bird1, hand1
@@ -283,7 +299,15 @@ class Cue:
     @property
     def strike_plane(self):
         """Calibrated lane center passed before a constant-speed bird leaves play."""
-        return self.end * ((self.end[2] - self.runout_z_m) / self.end[2])
+        plane = self.end * ((self.end[2] - self.runout_z_m) / self.end[2])
+        if self.start[1] == self.end[1]:
+            plane[1] = self.end[1]
+        return plane
+
+    def at_height(self, height):
+        start, end = self.start.copy(), self.end.copy()
+        start[1] = end[1] = height
+        return replace(self, start=start, end=end)
 
     @property
     def planned_strike_time_s(self):
@@ -819,10 +843,14 @@ class InterceptRound:
         self.score = self.hits = self.combo = 0
         self.product_round = ((self.config.intercept_product_round or self.config.intercept_incoming_balls)
                               and self.config.intercept_dual_hand and self.study is None)
-        self.strike_guide = (StrikeGuide(self.config.max_track_gap_s)
+        self.strike_guide = (StrikeGuide(self.config.max_track_gap_s,
+                                       forward_m=self.config.intercept_strike_guide_forward_m,
+                                       minimum_depth_m=self.config.min_depth_m)
                              if self.product_round and self.config.intercept_incoming_balls
                              and self.config.intercept_strike_round and self.config.intercept_strike_guidance else None)
         self._product_shoulders = None
+        self._preparation_heights = deque(maxlen=7)
+        self._preparation_shoulder_heights = deque(maxlen=12)
         self._station_samples = deque()
         self._station_offset = None
         self.active_hits = 0
@@ -957,6 +985,24 @@ class InterceptRound:
     def _usable_layout(self, layout):
         return layout is not None and (self.study is None or self.study.home_supported(layout))
 
+    def _apply_bird_heights(self, layout):
+        center = float(np.median(self._preparation_heights)) if self._preparation_heights else layout.near[1]
+        spread = min(self.config.intercept_bird_height_range_m, .12)
+        if spread or self.config.intercept_bird_shoulder_height:
+            if self._preparation_shoulder_heights:
+                shoulder_y = float(np.median(self._preparation_shoulder_heights))
+            else:
+                shoulders = self._product_shoulders or tuple(self._station_shoulders.values())
+                shoulder_y = float(np.mean([p[1] for p in shoulders])) if shoulders else layout.near[1] - .12
+            if self.config.intercept_bird_shoulder_height:
+                center, spread = shoulder_y, 0.
+            else:
+                center = float(np.clip(center, shoulder_y + .06 + .5 * spread, shoulder_y + .18 - .5 * spread))
+        seed = ((self.config.intercept_bird_seed or 0) << 32) + self.round_number
+        rng = random.Random(seed)
+        self.cues = tuple(c.at_height(center + rng.uniform(-.5 * spread, .5 * spread))
+                          if c.kind != "bomb" else c for c in self.cues)
+
     def _start_play(self, hand, layout):
         self.hand = hand
         self.layout = layout
@@ -972,6 +1018,8 @@ class InterceptRound:
                                                           if len(self._station_shoulders) == 1 else None),
                                        shoulders=self._product_shoulders, calibration_hand=hand,
                                        lateral_seed=self.config.intercept_bird_seed, round_number=self.round_number)
+            if self.config.intercept_bird_level_flight and self.config.intercept_incoming_balls:
+                self._apply_bird_heights(layout)
             if any(cue.min_approach_s for cue in self.cues):
                 self._round_end_s = max(self._round_end_s, self.cues[-1].end_s + .20)
             self.course_references = {}
@@ -1142,17 +1190,39 @@ class InterceptRound:
         elif self.phase in ("neutral", "retry_stance", "move_back") and any(hold.neutral_samples is not None for hold in self._hand_holds.values()):
             self.phase = "extend"
 
+    def _disk_contact(self, cue):
+        return cue is not None and cue.kind != "bomb" and self.config.intercept_bird_collision_area_scale != 1.
+
+    def _contact_radius(self, cue):
+        bird_radius = self.config.target_radius_m
+        if self._disk_contact(cue):
+            bird_radius *= math.sqrt(self.config.intercept_bird_collision_area_scale)
+        elif cue is not None and cue.kind != "bomb":
+            bird_radius *= self.config.intercept_bird_collision_volume_scale ** (1. / 3.)
+        return self.config.hand_radius_m + bird_radius - self.config.overlap_depth_m
+
+    def _contact_vertical_ratio(self, cue, radius):
+        if not self._disk_contact(cue):
+            return 1.
+        margin = self.config.hand_radius_m - self.config.overlap_depth_m
+        return 1. + (self.config.intercept_bird_collision_vertical_scale - 1.) * (radius - margin) / radius
+
     def _contact_band(self, cue):
+        if self._disk_contact(cue):
+            disk_depth = .5 * self.config.target_radius_m + self.config.hand_radius_m - self.config.overlap_depth_m
+            return min(disk_depth, self.layout.depth_band) if self.layout.far is not None else disk_depth
         if (cue is not None and self.layout.far is None
                 and (cue.uniform or (cue.long_approach and self.config.intercept_body_reach))):
-            # With no second scoring plane, the two visible volumes themselves define contact.
-            return self.config.hand_radius_m + self.config.target_radius_m - self.config.overlap_depth_m
+            # With no second scoring plane, the two collision volumes define contact.
+            return self._contact_radius(cue)
         return self.layout.depth_band
 
     def _inside(self, wrist, center, cue=None):
-        radius = self.config.hand_radius_m + self.config.target_radius_m - self.config.overlap_depth_m
+        radius = self._contact_radius(cue)
         delta = wrist - center
-        return abs(delta[2]) <= self._contact_band(cue) and np.linalg.norm(delta) <= radius
+        distance = (math.hypot(delta[0], delta[1] / self._contact_vertical_ratio(cue, radius))
+                    if self._disk_contact(cue) else np.linalg.norm(delta))
+        return abs(delta[2]) <= self._contact_band(cue) and distance <= radius
 
     def _observe_station(self, tracked):
         stamp = tracked.timestamp_s
@@ -1217,11 +1287,12 @@ class InterceptRound:
         motion = wrist - path.previous
         wrist_start = path.previous if first == 0. else path.previous + motion * first
         wrist_end = path.previous + motion * last
-        radius = self.config.hand_radius_m + self.config.target_radius_m - self.config.overlap_depth_m
+        radius = self._contact_radius(cue)
         knots = tuple(((t - elapsed_start) / (elapsed_end - elapsed_start), cue.position(t))
                       for t in cue.motion_knots(elapsed_start, elapsed_end))
         fraction = flight_contact_fraction(wrist_start, wrist_end, cue.position(elapsed_start),
-                                           cue.position(elapsed_end), radius, self._contact_band(cue), knots)
+                                           cue.position(elapsed_end), radius, self._contact_band(cue), knots,
+                                           disk=self._disk_contact(cue), vertical_ratio=self._contact_vertical_ratio(cue, radius))
         if fraction is None or (elapsed_end == cue.end_s and fraction >= 1.):
             return None
         return first + fraction * (last - first)
@@ -1477,11 +1548,16 @@ class InterceptRound:
             status = "PAUSED"
         elif not self.cues:
             old_phase = self.phase
+            if self.config.intercept_bird_guard_height and measured:
+                self._preparation_heights.append(float(np.median([point[1] for point in measured.values()])))
             if self.product_round:
                 pair = [tracked.joints.get(side + "_shoulder") for side in WRIST_HANDS]
                 if (all(joint is not None and joint.is_observed and joint.confidence >= self.config.confidence_threshold
                         for joint in pair) and .14 <= abs(pair[0].position[0] - pair[1].position[0]) <= .65):
                     self._product_shoulders = tuple(joint.position.copy() for joint in pair)
+                    if abs(pair[0].position[1] - pair[1].position[1]) <= .16:
+                        self._preparation_shoulder_heights.append(
+                            float((pair[0].position[1] + pair[1].position[1]) * .5))
             if self.body is not None and old_phase in ("neutral", "retry_stance", "move_back", "verify_stance"):
                 self.body.calibrate(tracked, dt if contiguous else 0.)
             self._calibrate(tracked, dt if contiguous else 0., frame)
@@ -1571,9 +1647,11 @@ class InterceptRound:
         visible = active is not None and active.target_id not in self.resolved and status != "FINISHED"
         strike_presentation = None
         if guide is not None:
-            radius = self.config.hand_radius_m + self.config.target_radius_m - self.config.overlap_depth_m
+            radius = self._contact_radius(active if visible else None)
             if visible:
-                guide.activate(active, radius, self._contact_band(active), self.config.target_radius_m, contact_fraction)
+                guide.activate(active, radius, self._contact_band(active), self.config.target_radius_m,
+                               contact_fraction, disk=self._disk_contact(active),
+                               vertical_ratio=self._contact_vertical_ratio(active, radius))
             else:
                 guide.activate(None, radius, radius, self.config.target_radius_m, contact_fraction)
             if status == "RUNNING":
@@ -1604,15 +1682,17 @@ class InterceptRound:
             delta = measured[feedback_hand] - targets[0].center
             lateral = float(np.linalg.norm(delta[:2]))
             depth = float(delta[2])
-            radius = self.config.hand_radius_m + self.config.target_radius_m - self.config.overlap_depth_m
-            surface_gap = float(np.linalg.norm(delta)) - radius
+            radius = self._contact_radius(active)
             band = self._contact_band(active)
+            plane_distance = math.hypot(delta[0], delta[1] / self._contact_vertical_ratio(active, radius))
+            surface_gap = (max(plane_distance - radius, abs(depth) - band) if self._disk_contact(active)
+                           else float(np.linalg.norm(delta)) - radius)
             if paths[feedback_hand].must_exit and surface_gap <= 0 and abs(depth) <= band:
                 reason = "leave_target"
             elif active.long_approach and self.config.intercept_body_reach and surface_gap > 0:
                 reason = "off_axis" if lateral >= abs(depth) else ("extend" if depth > 0 else "retract")
             else:
-                reason = ("off_axis" if lateral > radius else "extend" if depth > band
+                reason = ("off_axis" if plane_distance > radius else "extend" if depth > band
                           else "retract" if depth < -band else "aligned")
             feedback[feedback_hand] = HandFeedback(reason, surface_gap, depth, lateral)
         if not dual_hand:

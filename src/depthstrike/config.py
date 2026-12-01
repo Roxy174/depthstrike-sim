@@ -66,11 +66,18 @@ class AppConfig:
     intercept_wave_profile: str = "classic"  # Preserve the choreography in historical recordings.
     intercept_bird_seed: int | None = None  # A recorded seed enables the lateral-bird schedule.
     intercept_bird_forward_m: float = 0.0  # Older recordings use the original reach anchors.
+    intercept_bird_collision_volume_scale: float = 1.
+    intercept_bird_collision_area_scale: float = 1.
+    intercept_bird_collision_vertical_scale: float = 1.
+    intercept_bird_guard_height: bool = False
+    intercept_bird_shoulder_height: bool = False
+    intercept_bird_height_range_m: float = 0.
     intercept_bird_round_trip: bool = False
     intercept_product_round: bool = False
     intercept_strike_round: bool = False  # Earlier product recordings also scored passive blocks.
     intercept_strike_pacing: bool = False  # Historical strike recordings use the original timing.
     intercept_strike_guidance: bool = False
+    intercept_strike_guide_forward_m: float = 0.
     intercept_min_approach_s: float = 0.
     intercept_short_reach: bool = False  # Old recordings retain their original opening criteria.
     intercept_incoming_balls: bool = False
@@ -161,6 +168,7 @@ class AppConfig:
                              "intercept_rgb_preview", "intercept_finger_bridge", "intercept_dual_hand", "intercept_bird_round_trip", "intercept_product_round",
                              "intercept_incoming_balls", "intercept_long_approach", "intercept_body_reach", "intercept_strike_round",
                              "intercept_chest_height", "intercept_strike_pacing", "intercept_strike_guidance",
+                             "intercept_bird_guard_height", "intercept_bird_shoulder_height",
                              "intercept_short_reach",
                              "intercept_game_form_score",
                              "responsive_wrist_filter"):
@@ -180,7 +188,7 @@ class AppConfig:
                 continue
             if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value):
                 raise ValueError(f"{item.name} must be finite and numeric")
-            if value < 0 or (value == 0 and item.name not in {"smoothing_tau_s", "calibration_duration_s", "target_height_m", "fist_offset_m", "calibration_grace_s", "pose_confidence_threshold", "segmentation_threshold", "depth_recovery_s", "intercept_bird_forward_m", "intercept_min_approach_s"}):
+            if value < 0 or (value == 0 and item.name not in {"smoothing_tau_s", "calibration_duration_s", "target_height_m", "fist_offset_m", "calibration_grace_s", "pose_confidence_threshold", "segmentation_threshold", "depth_recovery_s", "intercept_bird_forward_m", "intercept_min_approach_s", "intercept_strike_guide_forward_m", "intercept_bird_height_range_m"}):
                 raise ValueError(f"{item.name} must be positive")
         if not 0 < self.target_reach_ratio < 1:
             raise ValueError("target_reach_ratio must be in (0, 1)")
@@ -208,6 +216,10 @@ class AppConfig:
             raise ValueError("depth_window_px must be an odd integer")
         if not isinstance(self.camera_timeout_ms, int):
             raise ValueError("camera_timeout_ms must be an integer")
+
+    @property
+    def intercept_bird_level_flight(self):
+        return self.intercept_bird_guard_height or self.intercept_bird_shoulder_height
 
     def to_dict(self):
         result = asdict(self)

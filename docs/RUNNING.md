@@ -17,6 +17,8 @@
 
 构建产物位于 `outputs/product-player/main/`，该目录的运行时清单指向当前工程的 `.venv`。可在 Unity Hub 打开 `unity/class_project/` 并编辑 `Assets/AngryGroupmates/Scenes/Grassland.unity`。正式硬件游玩和结算验证从 Windows 成品运行。
 
+只做无相机演示时，可用 `./Setup-Demo.ps1 -CharacterFbx 'C:/Assets/X Bot.fbx'` 安装演示依赖。连 Astra 时追加 `-Astra` 和 `-OpenNIRuntime`。
+
 ## 启动和打包
 
 接上 Astra 后运行成品并点击「开始游戏」。无相机的确定性演示使用同一个菜单，按下开始后由合成双手完成关卡。

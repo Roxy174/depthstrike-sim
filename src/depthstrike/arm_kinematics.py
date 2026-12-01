@@ -149,6 +149,32 @@ class ArmGeometryTracker:
         for samples in self.samples.values():
             samples.clear()
 
+    def reference_lengths(self, side):
+        if side in self.calibrated:
+            return self.lengths[side]
+        peer = "right" if side == "left" else "left"
+        return self.lengths[peer] if peer in self.calibrated else None
+
+    def _calibrate_lengths(self, side, t, dt, shoulder, elbow, wrist):
+        upper = np.linalg.norm(elbow - shoulder)
+        lower = np.linalg.norm(wrist - elbow)
+        if np.linalg.norm(wrist - shoulder) < .45 * (upper + lower):
+            return  # Depth from an overlapping limb is unreliable for calibration.
+        peer = "right" if side == "left" else "left"
+        if peer in self.calibrated and any(
+            abs(value - reference) > max(.065, .28 * reference)
+            for value, reference in zip((upper, lower), self.lengths[peer])
+        ):
+            return
+        samples = self.samples[side]
+        samples.append((t, upper, lower))
+        fit = fit_arm_lengths(samples)
+        if fit is not None:
+            weight = 1. - exp(-dt / .22)
+            old = self.lengths[side]
+            self.lengths[side] = tuple(a + weight * (b - a) for a, b in zip(old, fit))
+            self.calibrated.add(side)
+
     def _torso(self, points, t, dt):
         left, right = points["left_shoulder"], points["right_shoulder"]
         if left is not None and right is not None:
@@ -193,14 +219,7 @@ class ArmGeometryTracker:
             shoulder, elbow, wrist = [points[name] for name in names]
             if (all(point is not None for point in (shoulder, elbow, wrist)) and
                     all(observation.joints[name].depth_quality >= .65 for name in names)):
-                samples = self.samples[side]
-                samples.append((t, np.linalg.norm(elbow - shoulder), np.linalg.norm(wrist - elbow)))
-                fit = fit_arm_lengths(samples)
-                if fit is not None:
-                    weight = 1. - exp(-dt / .22)
-                    old = self.lengths[side]
-                    self.lengths[side] = tuple(a + weight * (b - a) for a, b in zip(old, fit))
-                    self.calibrated.add(side)
+                self._calibrate_lengths(side, t, dt, shoulder, elbow, wrist)
             if wrist is None:
                 continue
             if center is not None:
